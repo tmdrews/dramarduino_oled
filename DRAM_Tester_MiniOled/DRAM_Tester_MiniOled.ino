@@ -23,6 +23,8 @@
 **                        - OLED reset pin removed (pin 4 is XA5), display output deduplicated,
 **                          strings moved to flash (F()), debug variant replaced by SKIP_MEMORY_TESTS
 **                        - Detailed error report (test, address, row, column, expected/read value)
+**                        - New tests: March C-, checkerboard and data retention instead of
+**                          "write and read back at once" (finds address and coupling faults)
 */
 
 #include <Wire.h>
@@ -42,6 +44,12 @@
 // Wait after CAS falls before DO is sampled, in CPU cycles (62.5 ns each @ 16 MHz).
 // 4 cycles + input synchroniser are enough for -15 and -20 parts.
 #define CAS_READ_DELAY      4
+
+// Retention test: time without any refresh, in ms. The defaults are the
+// refresh periods from the data sheets. Larger values make a stress test
+// (good chips usually keep their data much longer at room temperature).
+#define RETENTION_MS_4164     2
+#define RETENTION_MS_41256    4
 
 #define SCREEN_DELAY_MS  1500   // how long the start screen is shown
 
@@ -103,6 +111,7 @@ static uint16_t addrCount;   // rows (= columns) of the chip
 struct Failure {
   uint16_t row, col;
   uint8_t  expected, actual;
+  uint8_t  element;          // March element (1-based)
 };
 static Failure failure;
 
@@ -113,7 +122,7 @@ struct BusAddr {
   uint8_t c, d;
 };
 
-static inline BusAddr busAddr(uint16_t a)
+static inline __attribute__((always_inline)) BusAddr busAddr(uint16_t a)
 {
   BusAddr b = { 0, 0 };
   if (a & 0x001) b.c |= XA0_BIT;
@@ -131,14 +140,14 @@ static inline BusAddr busAddr(uint16_t a)
 // The following functions must be called with interrupts disabled
 // (read-modify-write of the port registers).
 
-static inline void putAddr(BusAddr a)
+static inline __attribute__((always_inline)) void putAddr(BusAddr a)
 {
   PORTC = (PORTC & ~ADDR_MASK_C) | a.c;
   PORTD = (PORTD & ~ADDR_MASK_D) | a.d;
 }
 
 // Early write cycle: WE goes low before CAS, so DO stays high impedance.
-static inline void dramWrite(BusAddr row, BusAddr col, uint8_t v)
+static inline __attribute__((always_inline)) void dramWrite(BusAddr row, BusAddr col, uint8_t v)
 {
   putAddr(row);
   PORTC &= ~RAS_BIT;                                   // latch row
@@ -151,7 +160,7 @@ static inline void dramWrite(BusAddr row, BusAddr col, uint8_t v)
   __builtin_avr_delay_cycles(1);                       // tRP
 }
 
-static inline uint8_t dramRead(BusAddr row, BusAddr col)
+static inline __attribute__((always_inline)) uint8_t dramRead(BusAddr row, BusAddr col)
 {
   putAddr(row);
   PORTC &= ~RAS_BIT;                                   // latch row
@@ -167,7 +176,7 @@ static inline uint8_t dramRead(BusAddr row, BusAddr col)
 
 // Toggle the green LED now and then to show that the test is running.
 // (Writing a 1 to PINx toggles the output on the ATmega328P.)
-static inline void progress(uint16_t col)
+static inline __attribute__((always_inline)) void progress(uint16_t col)
 {
   if ((col & 0x3F) == 0x3F)
     PINB = G_LED_BIT;
@@ -183,46 +192,121 @@ static bool fail(uint16_t r, uint16_t c, uint8_t expected, uint8_t actual)
 }
 
 /* ========================= Tests ================================== */
+/*
+** All tests are March tests: a sequence of "elements", each of which walks
+** through the whole chip (ascending or descending) and performs the same
+** operations on every cell, e.g. "read, expect 0, then write 1".
+** In contrast to "write a cell and read it back at once", the value has to
+** survive while the rest of the chip is accessed, so this also finds
+** address decoder faults (two addresses hitting the same cell), coupling
+** faults between cells and data retention problems.
+**
+** Refresh: the row address is the fastest changing part of the address, so
+** every row gets a RAS cycle in each column pass. A read+write costs about
+** 8 us, and refresh only uses A0-A7 (41256: 256 rows / 4 ms) or A0-A6
+** (4164: 128 rows / 2 ms), so every refresh row is hit at least every
+** ~2 ms (41256) or ~1 ms (4164) - about half the specified period.
+** Don't make the inner loop much slower than that!
+*/
 
-// Writes every cell and reads it back immediately.
-// alternate = false: all cells v; alternate = true: v, !v, v, ... (stripes)
-static bool fillTest(uint8_t v, bool alternate)
+// Operations of one March element
+#define M_DOWN   0x01   // descending address order (default: ascending)
+#define M_R0     0x02   // read and expect 0
+#define M_R1     0x06   // read and expect 1
+#define M_W0     0x08   // write 0
+#define M_W1     0x18   // write 1
+#define M_PAUSE  0x20   // no element: wait without any access (retention)
+
+#define M_READ   0x02
+#define M_RVAL   0x04
+#define M_WRITE  0x08
+#define M_WVAL   0x10
+
+// Data background, XORed with the values of the March elements
+#define BG_SOLID    0
+#define BG_CHECKER  1   // (row ^ col) & 1
+
+// March C- (10n): stuck-at, transition, address decoder and coupling faults
+//   {(w0); up(r0,w1); up(r1,w0); down(r0,w1); down(r1,w0); (r0)}
+static const uint8_t marchCMinus[] PROGMEM = {
+  M_W0, M_R0 | M_W1, M_R1 | M_W0, M_DOWN | M_R0 | M_W1, M_DOWN | M_R1 | M_W0, M_R0
+};
+
+// Checkerboard (4n): every cell differs from its logical neighbours,
+// finds leakage between adjacent cells
+static const uint8_t checkerboard[] PROGMEM = {
+  M_W0, M_R0, M_W1, M_R1
+};
+
+// Data retention (4n + 2 pauses): both values must survive the refresh period
+static const uint8_t retention[] PROGMEM = {
+  M_W0, M_PAUSE, M_R0 | M_W1, M_PAUSE, M_R1
+};
+
+static void retentionPause()
 {
-  for (uint16_t c = 0; c < addrCount; c++) {
+  uint8_t ms = is41256 ? RETENTION_MS_41256 : RETENTION_MS_4164;
+  while (ms--)
+    delayMicroseconds(1000);       // busy wait, works with interrupts disabled
+}
+
+static bool marchElement(uint8_t op, uint8_t bg)
+{
+  const bool    down = op & M_DOWN;
+  const uint8_t rval = (op & M_RVAL) ? 1 : 0;
+  const uint8_t wval = (op & M_WVAL) ? 1 : 0;
+
+  for (uint16_t i = 0; i < addrCount; i++) {
+    uint16_t c = down ? addrCount - 1 - i : i;
     BusAddr col = busAddr(c);
-    progress(c);
-    for (uint16_t r = 0; r < addrCount; r++) {
+    progress(i);
+    for (uint16_t j = 0; j < addrCount; j++) {
+      uint16_t r = down ? addrCount - 1 - j : j;
       BusAddr row = busAddr(r);
-      dramWrite(row, col, v);
-      uint8_t got = dramRead(row, col);
-      if (got != v)
-        return fail(r, c, v, got);
-      if (alternate)
-        v ^= 1;
+      uint8_t inv = (bg == BG_CHECKER) ? (r ^ c) & 1 : 0;
+      if (op & M_READ) {
+        uint8_t expected = rval ^ inv;
+        uint8_t got = dramRead(row, col);
+        if (got != expected)
+          return fail(r, c, expected, got);
+      }
+      if (op & M_WRITE)
+        dramWrite(row, col, wval ^ inv);
     }
   }
   return true;
 }
 
-#define NUM_TESTS 4
+static bool runMarch(const uint8_t *elements, uint8_t count, uint8_t bg)
+{
+  for (uint8_t e = 0; e < count; e++) {
+    uint8_t op = pgm_read_byte(&elements[e]);
+    failure.element = e + 1;
+    if (op & M_PAUSE)
+      retentionPause();
+    else if (!marchElement(op, bg))
+      return false;
+  }
+  return true;
+}
+
+#define NUM_TESTS 3
 
 static const __FlashStringHelper *testName(uint8_t i)
 {
   switch (i) {
-    case 0:  return F("Pattern 01");
-    case 1:  return F("Pattern 10");
-    case 2:  return F("All 0");
-    default: return F("All 1");
+    case 0:  return F("March C-");
+    case 1:  return F("Checker");
+    default: return F("Retention");
   }
 }
 
 static bool runTest(uint8_t i)
 {
   switch (i) {
-    case 0:  return fillTest(0, true);
-    case 1:  return fillTest(1, true);
-    case 2:  return fillTest(0, false);
-    default: return fillTest(1, false);
+    case 0:  return runMarch(marchCMinus, sizeof(marchCMinus), BG_SOLID);
+    case 1:  return runMarch(checkerboard, sizeof(checkerboard), BG_CHECKER);
+    default: return runMarch(retention, sizeof(retention), BG_SOLID);
   }
 }
 
@@ -319,8 +403,9 @@ static void showError(uint8_t test)
   printCentered(F("Chip bad"), 2, 0);
   display.setTextSize(1);
   display.setCursor(0, 20);
-  display.print(F("Test: "));
   display.print(testName(test));
+  display.print(F(", step "));
+  display.print(failure.element);
   display.setCursor(0, 30);
   display.print(F("Addr: "));
   printHex(display, failAddress(), 5);
@@ -364,7 +449,8 @@ static void reportError(uint8_t test)
 {
   digitalWrite(R_LED, LOW);
   digitalWrite(G_LED, HIGH);
-  Serial.println(F("FAILED"));
+  Serial.print(F("FAILED in step "));
+  Serial.println(failure.element);
   Serial.print(F("  address "));
   printHex(Serial, failAddress(), 5);
   Serial.print(F(" (row "));
